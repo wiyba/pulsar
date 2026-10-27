@@ -40,9 +40,9 @@ REASONS = {
     6: "уважительное отсутствие",
     7: "нарушение распорядка",
 }
-COOLDOWN = {0: 60, 1: 0, 2: 120, 3: 120, 4: 120, 5: 60, 6: 120, 7: 120}
 
 logging.basicConfig(level=logging.INFO, format="%(name)s %(message)s")
+logging.getLogger("httpx").addFilter(lambda r: not (r.msg.startswith("HTTP Request") and r.args[1].host == "api.telegram.org" and r.args[3] < 400))
 log = logging.getLogger("pulsar")
 
 users = CONFIG["users"]
@@ -52,11 +52,16 @@ if os.path.exists(STATE):
     state |= json.load(open(STATE))
 pending = {}
 notified = {}
+locks = {}
 changed = asyncio.Event()
 tg = httpx.AsyncClient(base_url=f"https://api.telegram.org/bot{CONFIG['token']}", timeout=70)
 
 
 class Failed(Exception):
+    pass
+
+
+class Unavailable(Failed):
     pass
 
 
@@ -91,7 +96,7 @@ async def updates():
                 offset = update["update_id"] + 1
                 yield update
         except httpx.HTTPError as e:
-            log.warning("telegram: %s", e)
+            log.warning("telegram: %r", e)
             await asyncio.sleep(5)
 
 
@@ -173,8 +178,14 @@ def cookies_of(http):
     return [[c.name, c.value, c.domain, c.path] for c in http.cookies.jar]
 
 
+def ok(res):
+    if res.status_code >= 500:
+        raise Unavailable(f"{res.url.host} {res.status_code}")
+    return res
+
+
 async def rpc(http, service, method, payload=b""):
-    res = await http.post(f"{PULSE}/rtu_tc.{service}/{method}", content=b"\x00" + len(payload).to_bytes(4, "big") + payload, headers=GRPC)
+    res = ok(await http.post(f"{PULSE}/rtu_tc.{service}/{method}", content=b"\x00" + len(payload).to_bytes(4, "big") + payload, headers=GRPC))
     if res.status_code != 200 or "grpc" not in res.headers.get("content-type", ""):
         raise Failed(f"сессия истекла ({res.status_code})")
     status, message, body, pos = res.headers.get("grpc-status"), res.headers.get("grpc-message", ""), b"", 0
@@ -192,7 +203,7 @@ async def rpc(http, service, method, payload=b""):
     return body
 
 
-def mail_code(imap, since):
+def mail_code(imap, since, tag):
     box = imaplib.IMAP4_SSL(imap["host"])
     box.login(imap["user"], imap["password"])
     try:
@@ -204,19 +215,19 @@ def mail_code(imap, since):
                     continue
                 subject = str(email.header.make_header(email.header.decode_header(message["Subject"] or "")))
                 sent = email.utils.parsedate_to_datetime(message["Date"]).timestamp()
-                found = re.search(r"\b\d{6}\b", subject)
-                log.info("mail %s: %r, code %s", folder, subject, found and found.group())
-                if sent >= since - 60 and found:
+                found = re.search(r"\b(\d{6})\b.*#(\w+)", subject)
+                log.info("mail %s: %r, code %s", folder, subject, found and found.group(1))
+                if sent >= since - 60 and found and tag in (None, found.group(2)):
                     box.store(num, "+FLAGS", "\\Seen")
-                    return found.group()
+                    return found.group(1)
     finally:
         box.logout()
 
 
-async def ask_mail(imap):
+async def ask_mail(imap, tag):
     since = time.time()
     for _ in range(36):
-        code = await asyncio.to_thread(mail_code, imap, since)
+        code = await asyncio.to_thread(mail_code, imap, since, tag)
         if code:
             return code
         await asyncio.sleep(5)
@@ -240,10 +251,18 @@ def kc(html, key):
     return found and found.group(1).replace("\\u0026", "&").replace("\\/", "/")
 
 
+def flag(html, key):
+    return re.search(r'"' + key + r'"\s*:\s*true', html) is not None
+
+
+def lock(name):
+    return locks.setdefault(name, asyncio.Lock())
+
+
 async def submit(http, page, data):
     action = kc(page.text, "loginAction")
     if not action:
-        raise Failed(kc(page.text, "message") or "нет формы входа")
+        raise Failed(kc(page.text, "summary") or "нет формы входа")
     res = await http.post(action, data=data, headers={"Referer": str(page.url)}, follow_redirects=False)
     while res.status_code in (302, 303):
         url = urljoin(str(res.url), res.headers["location"])
@@ -265,21 +284,34 @@ async def login(name):
         state["creds"][name] = {"login": user["login"], "password": user["password"]}
         save()
     async with client(state["sessions"].get(name)) as http:
-        page = await http.get(PULSE + "/api/auth/login", params={"redirectUri": "/"})
+        page = ok(await http.get(PULSE + "/api/auth/login", params={"redirectUri": "/"}))
+        if page.status_code != 200:
+            raise Failed(f"вход {page.status_code}")
         page = await submit(http, page, {"username": user["login"], "password": user["password"]}) if page.url.host == "sso.mirea.ru" else None
-        for _ in range(5):
+        for _ in range(8):
             if page is None:
                 break
             kind = kc(page.text, "pageId")
             log.info("sso %s %s", name, kind)
-            if "required-action" in str(page.url):
+            if kind == "email-code-form":
+                tag = kc(page.text, "codeId")
+                code = await (ask_mail(user["imap"], tag) if "imap" in user else ask_chat(chat, f"код из письма #{tag}"))
+                page = await submit(http, page, {"emailCode": code, "login": "true"})
+            elif kind == "login-max-otp" and flag(page.text, "deliveryPending"):
+                await asyncio.sleep(2)
+                page = await submit(http, page, {"deliveryPoll": "true"})
+            elif kind == "login-max-otp" and flag(page.text, "showSkip"):
                 page = await submit(http, page, {"skip": "true"})
-            elif kind == "email-code-form":
-                code = await (ask_mail(user["imap"]) if "imap" in user else ask_chat(chat, "код из письма"))
-                page = await submit(http, page, {"emailCode": code})
+            elif kind == "login-max-otp" and not any(flag(page.text, key) for key in ("noPhoneNumber", "phoneNotRegistered", "sendFailed")):
+                page = await submit(http, page, {"code": await ask_chat(chat, "код из макса"), "login": "true"})
+            elif kind is None and "Form_Post" in page.text:
+                action = re.search(r'ACTION="([^"]+)"', page.text).group(1)
+                ok(await http.post(action, data=dict(re.findall(r'NAME="([^"]+)" VALUE="([^"]*)"', page.text))))
+                page = None
             else:
-                state["creds"].pop(name, None)
-                raise Failed(kc(page.text, "message") or f"страница входа {kind}")
+                if kind == "login":
+                    state["creds"].pop(name, None)
+                raise Failed(kc(page.text, "summary") or f"страница входа {kind}")
         cookies = cookies_of(http)
     if not any(c[0] == "Pulse.Auth.Cookie" for c in cookies):
         raise Failed("вход не дал Pulse.Auth.Cookie")
@@ -289,19 +321,20 @@ async def login(name):
 
 
 async def call(name, fn):
-    if name not in state["sessions"]:
-        await login(name)
-    for attempt in range(2):
-        async with client(state["sessions"][name]) as http:
-            try:
-                return await fn(http)
-            except Failed as e:
-                if attempt or "истекла" not in str(e):
-                    raise
-            finally:
-                state["sessions"][name] = cookies_of(http)
-                save()
-        await login(name)
+    async with lock(name):
+        if name not in state["sessions"]:
+            await login(name)
+        for attempt in range(2):
+            async with client(state["sessions"][name]) as http:
+                try:
+                    return await fn(http)
+                except Failed as e:
+                    if attempt or "истекла" not in str(e):
+                        raise
+                finally:
+                    state["sessions"][name] = cookies_of(http)
+                    save()
+            await login(name)
 
 
 async def student(http):
@@ -383,7 +416,8 @@ async def handle(name, chat, message):
             save()
             reply = "отметки включены" if state["marks"][name] else "отметки выключены"
         elif command == "логин":
-            await login(name)
+            async with lock(name):
+                await login(name)
             reply = "вошёл"
         elif command in HANDLERS:
             reply = await call(name, HANDLERS[command])
@@ -401,13 +435,16 @@ async def mark(name, token):
     if time.time() < state["cooldown"].get(name, 0):
         return
     state["cooldown"][name] = time.time() + 60
+    cooldown = 0
     try:
         reason = await call(name, lambda http: approve(http, token))
         result = "✓ отмечен" if reason is None else f"✗ {REASONS.get(reason, reason)}"
-        cooldown = 120 if reason is None else COOLDOWN.get(reason, 60)
+        cooldown = 120 if reason is None else 15 if reason == 5 else 0
+    except Unavailable as e:
+        result = f"✗ {e}"
     except Exception as e:
         log.exception("mark %s", name)
-        result, cooldown = f"✗ {e}", 60
+        result = f"✗ {e}"
     state["cooldown"][name] = time.time() + cooldown
     save()
     log.info("mark %s %s: %s", name, token, result)
