@@ -13,7 +13,7 @@
         default = pkgs.writeShellApplication {
           name = "pulsar";
           runtimeInputs = [ (python pkgs) ];
-          text = ''exec python3 ${./pulsar.py} "$@"'';
+          text = ''exec python3 ${./main.py} "$@"'';
         };
       });
 
