@@ -57,16 +57,18 @@ logging.basicConfig(level=logging.INFO, format="%(name)s %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger("pulsar")
 
-users = CONFIG["users"]
-chats = {int(user["telegram"]): name for name, user in users.items()}
-state = {"sessions": {}, "creds": {}, "agents": {}, "marks": {}, "last": "", "updated": 0, "pin": {"chat": None, "thread": None, "message": None}}
+users = CONFIG["users"].split()
+admin = users[0]
+mailboxes = CONFIG.get("imap", {})
+state = {"sessions": {}, "creds": {}, "agents": {}, "marks": {}, "last": "", "updated": 0, "build": "", "pin": {"chat": None, "thread": None, "message": None}}
 if os.path.exists(STATE):
     state |= json.load(open(STATE))
-locks = {name: asyncio.Lock() for name in users}
+locks = {user: asyncio.Lock() for user in users}
 waiting = {}
 resume = {}
 notified = {}
 reminded = {}
+reported = {}
 changed = asyncio.Event()
 tg = httpx.AsyncClient(base_url=f"https://api.telegram.org/bot{CONFIG['token']}", timeout=70)
 
@@ -83,13 +85,13 @@ class Failed(Exception):
     pass
 
 
+class Unexpected(Exception):
+    pass
+
+
 def save():
     with open(STATE, "w") as f:
         json.dump(state, f)
-
-
-def chat_of(name):
-    return int(users[name]["telegram"])
 
 
 def text_of(message):
@@ -101,13 +103,13 @@ def explain(error):
         return "✗ обновите сессию", ""
     if isinstance(error, Down):
         return "✗ сервисы мирэа недоступны", str(error)
-    if isinstance(error, Failed):
+    if isinstance(error, (Failed, Unexpected)):
         return "✗ ошибка", str(error)
     return "✗ ошибка", "".join(traceback.format_exception(error))
 
 
-def keyboard(name):
-    marks = "отметки: вкл" if state["marks"].get(name) else "отметки: выкл"
+def keyboard(user):
+    marks = "отметки: вкл" if state["marks"].get(user) else "отметки: выкл"
     return {"keyboard": [["расписание", "проходы", "брс"], [marks, "статус", "логин"]], "resize_keyboard": True, "is_persistent": True}
 
 
@@ -129,25 +131,34 @@ async def telegram(method, **params):
     raise Failed(f"telegram {method}: {problem}")
 
 
-async def send(chat, text, detail="", markup=None):
+async def send(user, text, detail="", markup=None):
     body = html.escape(text)
     if detail:
         body += "\n<blockquote expandable>" + html.escape(detail[-3000:]) + "</blockquote>"
     try:
-        await telegram("sendMessage", chat_id=chat, text=body, parse_mode="HTML", reply_markup=markup or keyboard(chats[chat]))
+        await telegram("sendMessage", chat_id=user, text=body, parse_mode="HTML", reply_markup=markup or keyboard(user))
     except Exception as error:
-        log.warning("send %s: %r", chats[chat], error)
+        log.warning("send %s: %r", user, error)
 
 
-async def ask(chat, prompt):
-    await send(chat, prompt, markup={"remove_keyboard": True})
-    waiting[chat] = asyncio.get_running_loop().create_future()
+async def report(what, user, error):
+    if isinstance(error, (Expired, Down, Failed)):
+        return
+    text = f"✗ {what}: {type(error).__name__}"
+    if time.time() - reported.get(text, 0) > 3600:
+        reported[text] = time.time()
+        await send(admin, text, f"{user}\n{explain(error)[1]}")
+
+
+async def ask(user, prompt):
+    await send(user, prompt, markup={"remove_keyboard": True})
+    waiting[user] = asyncio.get_running_loop().create_future()
     try:
-        return await asyncio.wait_for(waiting[chat], 300)
+        return await asyncio.wait_for(waiting[user], 300)
     except TimeoutError:
         raise Failed("нет ответа за 5 минут")
     finally:
-        waiting.pop(chat, None)
+        waiting.pop(user, None)
 
 
 async def updates():
@@ -229,18 +240,18 @@ def seconds(message, number):
     return first(first(message, number, b""), 1, 0)
 
 
-def agent(name):
-    if name not in state["agents"]:
-        state["agents"][name] = AGENT.format(random.choice(CHROME))
+def agent(user):
+    if user not in state["agents"]:
+        state["agents"][user] = AGENT.format(random.choice(CHROME))
         save()
-    return state["agents"][name]
+    return state["agents"][user]
 
 
-def client(name, cookies):
+def client(user, cookies):
     jar = httpx.Cookies()
     for cookie, value, domain, path in cookies:
         jar.set(cookie, value, domain=domain, path=path)
-    return httpx.AsyncClient(headers={"User-Agent": agent(name)}, cookies=jar, timeout=30, follow_redirects=True)
+    return httpx.AsyncClient(headers={"User-Agent": agent(user)}, cookies=jar, timeout=30, follow_redirects=True)
 
 
 def cookies_of(http):
@@ -290,7 +301,7 @@ async def rpc(http, service, method, payload=b""):
     if res.status_code == 401 or res.url.host != "pulse.mirea.ru":
         raise Expired()
     if res.status_code != 200 or "grpc" not in res.headers.get("content-type", ""):
-        raise Failed(describe(res))
+        raise Unexpected(describe(res))
     status = res.headers.get("grpc-status")
     message = res.headers.get("grpc-message", "")
     body = b""
@@ -311,7 +322,7 @@ async def rpc(http, service, method, payload=b""):
     if status == "16":
         raise Expired()
     if status not in (None, "0"):
-        raise Failed(f"{method}\ngrpc-status: {status}\ngrpc-message: {unquote(message)}")
+        raise Unexpected(f"{method}\ngrpc-status: {status}\ngrpc-message: {unquote(message)}")
     return body
 
 
@@ -355,28 +366,28 @@ async def renewing(http, action):
         return await action(http)
 
 
-async def with_session(name, action):
-    async with locks[name]:
-        if name not in state["sessions"]:
+async def with_session(user, action):
+    async with locks[user]:
+        if user not in state["sessions"]:
             raise Expired()
-        async with client(name, state["sessions"][name]) as http:
+        async with client(user, state["sessions"][user]) as http:
             try:
                 return await renewing(http, action)
             except Expired:
-                del state["sessions"][name]
-                log.info("session %s: expired", name)
+                del state["sessions"][user]
+                log.info("session %s: expired", user)
                 raise
             finally:
-                if name in state["sessions"]:
-                    state["sessions"][name] = cookies_of(http)
+                if user in state["sessions"]:
+                    state["sessions"][user] = cookies_of(http)
                 save()
 
 
-async def credentials(name, chat):
-    mail = await ask(chat, "отправьте почту")
-    password = await ask(chat, "отправьте пароль")
-    await tg.post("/deleteMessage", json={"chat_id": chat, "message_id": password["message_id"]})
-    state["creds"][name] = {"login": text_of(mail), "password": text_of(password)}
+async def credentials(user):
+    mail = await ask(user, "отправьте почту")
+    password = await ask(user, "отправьте пароль")
+    await tg.post("/deleteMessage", json={"chat_id": user, "message_id": password["message_id"]})
+    state["creds"][user] = {"login": text_of(mail), "password": text_of(password)}
     save()
 
 
@@ -409,40 +420,40 @@ async def mailbox_code(imap, tag):
     raise Failed(f"код #{tag} не пришёл на почту за 3 минуты")
 
 
-async def email_code(name, chat, tag):
-    if "imap" in users[name]:
-        return await mailbox_code(users[name]["imap"], tag)
-    return text_of(await ask(chat, f"код из письма (#{tag})"))
+async def email_code(user, tag):
+    if user in mailboxes:
+        return await mailbox_code(mailboxes[user], tag)
+    return text_of(await ask(user, f"код из письма (#{tag})"))
 
 
 async def submit(http, page, data):
     action = field(page.text, "loginAction")
     if action is None or httpx.URL(action).host != "sso.mirea.ru":
-        raise Failed("у страницы sso нет адреса формы\n" + describe(page))
+        raise Unexpected("у страницы sso нет адреса формы\n" + describe(page))
     return await request(http, "POST", action, data=data, headers={"Referer": str(page.url)})
 
 
-async def answer(name, chat, http, page, done):
+async def answer(user, http, page, done):
     kind = field(page.text, "pageId")
     if kind is None:
         after = await callback(http, page)
         if after is None:
-            raise Failed("неизвестная страница\n" + describe(page))
+            raise Unexpected("неизвестная страница\n" + describe(page))
         return after
     if kind == "qr-login":
         kind = "login"
     if kind in done:
         if kind == "login":
-            del state["creds"][name]
+            del state["creds"][user]
             save()
         raise Failed("sso не принял ответ\n" + describe(page))
     if kind == "login":
         done.add(kind)
-        creds = state["creds"][name]
+        creds = state["creds"][user]
         return await submit(http, page, {"username": creds["login"], "password": creds["password"], "credentialId": "", "rememberMe": "on"})
     if kind == "email-code-form":
         done.add(kind)
-        code = await email_code(name, chat, field(page.text, "codeId"))
+        code = await email_code(user, field(page.text, "codeId"))
         return await submit(http, page, {"emailCode": code, "login": "true"})
     if kind == "login-max-otp" and flag(page.text, "deliveryPending"):
         await asyncio.sleep(2)
@@ -451,35 +462,35 @@ async def answer(name, chat, http, page, done):
         return await submit(http, page, {"skip": "true"})
     if kind == "login-max-otp":
         done.add(kind)
-        code = text_of(await ask(chat, "код из max"))
+        code = text_of(await ask(user, "код из max"))
         return await submit(http, page, {"code": code, "login": "true"})
-    raise Failed("неизвестная страница sso\n" + describe(page))
+    raise Unexpected("неизвестная страница sso\n" + describe(page))
 
 
-async def authorize(name, chat, http):
+async def authorize(user, http):
     page = await request(http, "GET", ENTRY, params=REMEMBER)
     done = set()
     for _ in range(20):
         if page.url.host == "pulse.mirea.ru":
             return
-        page = await answer(name, chat, http, page, done)
-    raise Failed("вход не завершился за 20 шагов\n" + describe(page))
+        page = await answer(user, http, page, done)
+    raise Unexpected("вход не завершился за 20 шагов\n" + describe(page))
 
 
-async def login(name, chat):
-    async with locks[name]:
-        if name not in state["creds"]:
-            await credentials(name, chat)
-        async with client(name, []) as http:
-            await authorize(name, chat, http)
+async def login(user):
+    async with locks[user]:
+        if user not in state["creds"]:
+            await credentials(user)
+        async with client(user, []) as http:
+            await authorize(user, http)
             try:
                 await me(http)
             except Expired:
-                raise Failed("pulse не признал сессию после входа")
-            state["sessions"][name] = cookies_of(http)
+                raise Unexpected("pulse не признал сессию после входа")
+            state["sessions"][user] = cookies_of(http)
             save()
-    reminded.pop(name, None)
-    log.info("session %s: started", name)
+    reminded.pop(user, None)
+    log.info("session %s: started", user)
     return "✓ успешно\nдля обновления сессии повторно используйте 'логин'"
 
 
@@ -588,49 +599,51 @@ async def service_line(http, url):
     return f"✓ {host}"
 
 
-async def status(name):
-    async with httpx.AsyncClient(headers={"User-Agent": agent(name)}, timeout=10) as http:
+async def status(user):
+    async with httpx.AsyncClient(headers={"User-Agent": agent(user)}, timeout=10) as http:
         lines = await asyncio.gather(*(service_line(http, url) for url in SERVICES))
     try:
-        lines.append("✓ сессия: " + await with_session(name, me))
+        lines.append("✓ сессия: " + await with_session(user, me))
     except Exception as error:
         lines.append(explain(error)[0])
     return "\n".join(lines)
 
 
-def toggle(name):
-    state["marks"][name] = not state["marks"].get(name)
+def toggle(user):
+    state["marks"][user] = not state["marks"].get(user)
     save()
-    return "отметки включены" if state["marks"][name] else "отметки выключены"
+    return "отметки включены" if state["marks"][user] else "отметки выключены"
 
 
-async def run(name, chat, command):
+async def run(user, command):
     if command == "логин":
-        return await login(name, chat)
+        return await login(user)
     if command == "статус":
-        return await status(name)
+        return await status(user)
     if command.startswith("отметки"):
-        return toggle(name)
+        return toggle(user)
     if command in REPORTS:
-        return await with_session(name, REPORTS[command])
-    if command.startswith("setup"):
+        return await with_session(user, REPORTS[command])
+    if command.startswith("setup") and user == admin:
         return await setup(*map(int, command.split()[1:]))
     return "кнопки снизу"
 
 
-async def handle(name, chat, message):
-    question = waiting.pop(chat, None)
+async def handle(user, message):
+    question = waiting.pop(user, None)
     if question is not None and not question.done():
         question.set_result(message)
         return
     command = text_of(message).lower().lstrip("/")
     detail = ""
     try:
-        reply = await run(name, chat, command)
+        reply = await run(user, command)
     except Exception as error:
         reply, detail = explain(error)
-        log.warning("%s %s: %s", name, command.split()[0], f"{reply}\n{detail}".strip())
-    await send(chat, reply, detail)
+        log.warning("%s %s: %s", user, command.split()[0], f"{reply}\n{detail}".strip())
+        if user != admin:
+            await report(command.split()[0], user, error)
+    await send(user, reply, detail)
 
 
 async def approve(http, token):
@@ -640,14 +653,14 @@ async def approve(http, token):
     return first(first(reply, 1, b""), 1, 0), reply
 
 
-async def mark(name, token):
-    if time.time() < resume.get(name, 0):
+async def mark(user, token):
+    if time.time() < resume.get(user, 0):
         return
-    resume[name] = time.time() + 60
+    resume[user] = time.time() + 60
     pause = 0
     detail = ""
     try:
-        reason, reply = await with_session(name, lambda http: approve(http, token))
+        reason, reply = await with_session(user, lambda http: approve(http, token))
         if reason is None:
             result = "✓ успешная отметка"
             pause = 120
@@ -657,15 +670,17 @@ async def mark(name, token):
         else:
             result = "✗ неуспешная отметка\nнеизвестная причина"
             detail = f"reason: {reason}\nreply: {reply.hex()}"
+            await report("отметка", user, Unexpected(detail))
     except Exception as error:
         headline, detail = explain(error)
         result = "✗ неуспешная отметка\n" + headline.removeprefix("✗ ")
-    resume[name] = time.time() + pause
-    log.info("mark %s: %s", name, f"{result}\n{detail}".strip())
-    last, moment = notified.get(name, ("", 0))
+        await report("отметка", user, error)
+    resume[user] = time.time() + pause
+    log.info("mark %s: %s", user, f"{result}\n{detail}".strip())
+    last, moment = notified.get(user, ("", 0))
     if result != last or time.time() - moment > 600:
-        notified[name] = (result, time.time())
-        await send(chat_of(name), result, detail)
+        notified[user] = (result, time.time())
+        await send(user, result, detail)
 
 
 async def links(group):
@@ -680,9 +695,9 @@ async def links(group):
                     state["updated"] = int(time.time())
                     save()
                     changed.set()
-                    for name in users:
-                        if state["marks"].get(name):
-                            group.create_task(mark(name, found.group(1)))
+                    for user in users:
+                        if state["marks"].get(user):
+                            group.create_task(mark(user, found.group(1)))
         except httpx.HTTPError as error:
             log.warning("links: %r", error)
         await asyncio.sleep(1)
@@ -725,19 +740,50 @@ async def setup(chat, thread=None):
     return "закрепил"
 
 
-async def tick():
-    for name in list(state["sessions"]):
+async def canary():
+    async with client(admin, []) as http:
+        page = await request(http, "GET", PULSE)
+    found = re.search(r'/assets/index-[^"]+\.js', page.text)
+    if found is None:
+        raise Unexpected("на странице pulse нет index-*.js\n" + describe(page))
+    if found.group() == state["build"] or admin not in state["sessions"]:
+        return
+    lines = ["новая сборка pulse"]
+    details = []
+    for name, action in REPORTS.items():
         try:
-            await with_session(name, me)
+            details.append(await with_session(admin, action))
+            lines.append("✓ " + name)
+        except Down:
+            raise
         except Exception as error:
-            log.info("probe %s: %s", name, type(error).__name__)
+            headline, detail = explain(error)
+            lines.append(f"✗ {name}: " + headline.removeprefix("✗ "))
+            details.append(detail)
+    state["build"] = found.group()
+    save()
+    await send(admin, "\n".join(lines), "\n\n".join(details))
+
+
+async def tick():
+    for user in list(state["sessions"]):
+        try:
+            await with_session(user, me)
+        except Exception as error:
+            log.info("probe %s: %s", user, type(error).__name__)
+            await report("проба", user, error)
+    try:
+        await canary()
+    except Exception as error:
+        log.info("canary: %s", type(error).__name__)
+        await report("канарейка", admin, error)
     now = datetime.now()
     if not 8 <= now.hour < 22:
         return
-    for name in users:
-        if state["marks"].get(name) and name not in state["sessions"] and reminded.get(name) != now.date():
-            reminded[name] = now.date()
-            await send(chat_of(name), "✗ обновите сессию")
+    for user in users:
+        if state["marks"].get(user) and user not in state["sessions"] and reminded.get(user) != now.date():
+            reminded[user] = now.date()
+            await send(user, "✗ обновите сессию")
 
 
 async def watch():
@@ -753,9 +799,9 @@ async def main():
         group.create_task(watch())
         async for update in updates():
             message = update.get("message") or {}
-            chat = message.get("chat", {}).get("id")
-            if chat in chats:
-                group.create_task(handle(chats[chat], chat, message))
+            user = str(message.get("chat", {}).get("id"))
+            if user in users:
+                group.create_task(handle(user, message))
 
 
 if __name__ == "__main__":
